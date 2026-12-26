@@ -16,7 +16,7 @@ pub(crate) struct PhotoMeasures {
     /// Its luminance's 0.1th percentile: a darkest level a few dark pixels do not move,
     /// which Camera Raw's default black follows.
     pub(crate) dark: f32,
-    /// Its luminance's 99th percentile (plain, used by HDR positive Whites).
+    /// Its luminance's 99th percentile.
     pub(crate) p99: f32,
     /// Its luminance's 99th percentile excluding flat regions (tested at as-shot white
     /// balance, reduced to `MAX_EDGE`): a stop below the level SDR positive Whites

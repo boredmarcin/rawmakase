@@ -2693,7 +2693,7 @@ photos (`family`), and six holdout photos (`X100V`, `Z50 II`, `Z5 II`, `S1M2ES`,
 base in luminance stops on the shared below-white mask, HDR above-white effect
 against SDR below-white, and added mean ΔE_ITP).
 
-#### Mask Hue (`±1..±100`, up to Amount 100%) — PASSES, refusal lifted
+#### Mask Hue (`±180°`, up to Amount 100%) — PASSES, refusal lifted
 
 Probing synthetic HDR color cubes (`cube_lin.dng`, `cube_acr3.dng`, `cube_look.dng`
 at HDR levels `0.25..4.0`) across `±15°, ±30°, +60°, ±90°, +180°` identified Camera

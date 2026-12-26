@@ -298,11 +298,11 @@ pub(crate) fn saturate_hdr(d: &LocalDelta, p: [f32; 3]) -> [f32; 3] {
     let mx = r.max(g).max(b);
     let mn = r.min(g).min(b);
     let diff = mx - mn;
-    if mx <= 0. || diff <= 1e-12 {
+    if mx <= 0. || !mx.is_finite() || diff <= 1e-12 {
         return p;
     }
     let md = r + g + b - mx - mn;
-    let t = (md - mn) / diff;
+    let t = ((md - mn) / diff).clamp(0., 1.);
     let t1 = t * (1. - t);
     let l_sm = 0.5 * (mx + mn) + 0.25 * diff * t1 * (1. - 2. * t);
     let c_sm = diff * (1. - 0.5 * t1);
@@ -356,10 +356,13 @@ pub(crate) fn desaturate_hdr(d: &LocalDelta, p: [f32; 3]) -> [f32; 3] {
     let [r, g, b] = p.map(|v| v.max(0.));
     let mx = r.max(g).max(b);
     let mn = r.min(g).min(b);
+    if !mx.is_finite() {
+        return p;
+    }
     let diff = mx - mn;
     let l_sm = if diff > 1e-12 {
         let md = r + g + b - mx - mn;
-        let t = (md - mn) / diff;
+        let t = ((md - mn) / diff).clamp(0., 1.);
         0.5 * (mx + mn) + 0.25 * diff * t * (1. - t) * (1. - 2. * t)
     } else {
         0.5 * (mx + mn)
@@ -474,10 +477,28 @@ mod tests {
             (q_dark[0] - (1. / 32. + a_dark * (-0.3 / 32.))).abs() < 1e-5,
             "{q_dark:?}"
         );
-        // Gray and negative Saturation are left alone.
+        // Gray and negative Saturation are left alone; near-neutral ULPs and +Inf stay safe.
         assert_eq!(saturate_hdr(&d, [2.; 3]), [2.; 3]);
+        let near_gray = [16.0, 16.0, f32::from_bits(16.0f32.to_bits() - 1)];
+        let q_near = saturate_hdr(&d, near_gray);
+        assert!(
+            q_near
+                .iter()
+                .all(|v| v.is_finite() && (v - 16.0).abs() < 1e-4),
+            "{q_near:?}"
+        );
+        assert!(
+            !saturate_hdr(&d, [f32::INFINITY, 1.0, 0.5])
+                .iter()
+                .any(|v| v.is_nan())
+        );
         d[slot::SATURATION] = -0.5;
         assert_eq!(saturate_hdr(&d, p), p);
+        assert!(
+            !desaturate_hdr(&d, [f32::INFINITY, 1.0, 0.5])
+                .iter()
+                .any(|v| v.is_nan())
+        );
     }
     /// Negative HDR mask Saturation blends toward PV2012's C¹-smooth HSL lightness `l_sm`
     /// by `(1 + k).max(0)` at any brightness (no shadow rolloff).

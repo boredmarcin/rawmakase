@@ -549,7 +549,12 @@ impl GlobalTone {
     /// The white curve `curve` at scene value `x`.
     fn white_at(&self, curve: &[f32; U_SAMPLES], x: f32) -> f32 {
         if let Some(gains) = &self.hdr {
-            return self.hdr_toe(curve, x) * super::hdr_whites::gain(gains, x).exp2();
+            let g = super::hdr_whites::gain(gains, x).exp2();
+            return if self.whites > 0. {
+                self.hdr_toe(curve, x * g)
+            } else {
+                self.hdr_toe(curve, x) * g
+            };
         }
         self.sdr_white_at(curve, x)
     }
@@ -635,12 +640,18 @@ impl GlobalTone {
                 dark_keys
                     .iter()
                     .flat_map(|key| {
+                        let key = match &self.hdr {
+                            Some(gains) if self.whites > 0. => {
+                                *key + super::hdr_whites::gain(gains, key.exp2())
+                            }
+                            _ => *key,
+                        };
                         if self.hdr.is_none() && self.blacks > BLACK_REMOVED {
                             remove_calibration_black(self.top - 14.).to_vec()
                         } else if self.blacks > 0. {
-                            positive_blacks(self.blacks, *key, self.top - 14.).to_vec()
+                            positive_blacks(self.blacks, key, self.top - 14.).to_vec()
                         } else {
-                            black_correction(*key, self.top - 14.).to_vec()
+                            black_correction(key, self.top - 14.).to_vec()
                         }
                     })
                     .collect(),
@@ -665,6 +676,8 @@ impl GlobalTone {
             // 0.25 B`), applied before the default black toe (`hdr_toe` + `default_black`),
             // matching Camera Raw 19.0.1.
             (Some(gains), _) if self.whites > 0. => {
+                // Clamp negative channels before L255 to match `rgb_tone` and `develop.wgsl`.
+                let p = p.map(|v| v.max(0.));
                 let gain = super::hdr_whites::gain(gains, luma_255(p)).exp2();
                 rgb_tone(p.map(|v| v * gain), |x| self.hdr_toe(&self.white, x))
             }
@@ -1695,6 +1708,43 @@ mod tests {
                     "whites={whites} boundary={boundary}: lo={a} hi={b}"
                 );
             }
+        }
+    }
+
+    /// HDR positive Whites clamps negative channels before L255 (matching `develop.wgsl`),
+    /// stretches `set_shadow_black` dark keys identically to `default_black` (no step at
+    /// feathered mask edges), and keeps `white_curve` in sync with `apply` below 0.5.
+    #[test]
+    fn hdr_positive_whites_edge_cases_and_mask_continuity() {
+        let mut tone = GlobalTone::hdr(0.5, -4., 0., -7.5, -7.5, true);
+        // Finding 2: negative channel must be clamped to 0 before L255, matching GPU.
+        assert_eq!(
+            tone.apply([0.5, 0.1, -0.3]),
+            tone.apply([0.5, 0.1, 0.0]),
+            "negative channels should clamp before L255"
+        );
+        // Finding 4: white_curve(x) applies gain before hdr_toe, matching apply on grays
+        // when black_point is disabled (no extra default_black pass).
+        let no_bp = GlobalTone::hdr(0.5, -4., 0., -7.5, -7.5, false);
+        for x in [0.002f32, 0.02, 0.1, 0.4, 2.0] {
+            let got = no_bp.white_curve(x);
+            let applied = no_bp.apply([x; 3])[0];
+            assert!(
+                (got - applied).abs() < 1e-6,
+                "x={x}: white_curve={got} apply={applied}"
+            );
+        }
+        // Finding 3: set_shadow_black with uniform dark_key=-7.5 must be continuous as
+        // shadow_delta -> 0 (matching self.default_black's stretched effective_dark).
+        let keys = [-7.5f32; SHADOW_BLACK_ROWS];
+        tone.set_shadow_black(0., &keys);
+        for x in [2f32.powi(-9), 2f32.powi(-8), 2f32.powi(-7), 0.1] {
+            let uncovered = tone.apply_with_shadow([x; 3], 0.)[0];
+            let tiny_mask = tone.apply_with_shadow([x; 3], 1e-4)[0];
+            assert!(
+                (uncovered - tiny_mask).abs() < 1e-5,
+                "step at shadow_delta->0 for x={x}: {uncovered} vs {tiny_mask}"
+            );
         }
     }
 }

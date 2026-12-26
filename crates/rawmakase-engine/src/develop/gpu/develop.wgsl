@@ -1386,12 +1386,13 @@ fn scene_global(q_in: vec3<f32>) -> vec3<f32> {
     let neg_whites = offset(P_SCENE_NEG_WHITES);
     let q_raw = print_render(max(q_in, vec3(0.0)));
     // Positive Whites in HDR: scalar gain keyed on L255 applied before the default black toe.
+    // Guard with `if` rather than `select` so SDR passes (`P_HDR == -1`) and non-positive
+    // HDR Whites never call `hdr_gain`.
     let lum_gain = V_HDR && whites > 0.0;
-    let q = select(
-        q_raw,
-        q_raw * exp2(hdr_gain(dot(q_raw, vec3(0.25, 0.50, 0.25)))),
-        lum_gain,
-    );
+    var q = q_raw;
+    if lum_gain {
+        q = q_raw * exp2(hdr_gain(dot(q_raw, vec3(0.25, 0.50, 0.25))));
+    }
     let lo = min(min(q.x, q.y), q.z);
     let hi = max(max(q.x, q.y), q.z);
     var ya: f32;
