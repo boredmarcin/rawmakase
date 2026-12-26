@@ -2129,9 +2129,10 @@ mod tests {
     /// global slider renders (Shadows and Highlights through Camera Raw's mask curve),
     /// above white too, and half a frame's mask changes only its half; its Contrast and
     /// Color leave light above white alone, its Whites lifts light above white too, and
-    /// Sharpness and Noise leave tone alone; negative Saturation renders too. Blacks, Hue
-    /// and Saturation above +50 refuse the master by name, and the GPU leaves a masked
-    /// master to the CPU.
+    /// Sharpness and Noise leave tone alone; Hue (up to Amount 100%) and Saturation
+    /// (−100 to +100) render too. Blacks, Hue at Amount above 100%, and Saturation
+    /// above +100 refuse the master by name, and the GPU leaves a masked master to the
+    /// CPU.
     #[test]
     fn a_mask_renders_in_the_master_with_the_global_sliders_it_shares() -> Result<()> {
         use crate::develop::pipeline::pixel_params::supported_hdr;
@@ -2370,13 +2371,53 @@ mod tests {
                 "{column}: {p:?} {q:?}"
             );
         }
-        for (name, adjust) in [
+        // Positive Saturation renders up to +100 (Camera Raw 19.0.1's PV2012 C1-smooth
+        // HSV/HSL operator in linear ProPhoto): the colored patch gains channel spread
+        // while gray patches keep their light, above white too.
+        let saturated = render(&everywhere(LocalAdjust {
+            saturation: 0.8,
+            ..Default::default()
+        }))?;
+        let (p, q) = (at(&saturated, 1), at(&plain, 1));
+        assert!(spread(p) > 1.1 * spread(q), "{p:?} {q:?}");
+        for column in [0, 3, 4] {
+            let (p, q) = (at(&saturated, column), at(&plain, column));
+            assert!(
+                p.iter()
+                    .zip(&q)
+                    .all(|(a, b)| (a - b).abs() <= 1e-3 * b.max(0.05)),
+                "{column}: {p:?} {q:?}"
+            );
+        }
+        // Hue renders up to Amount 100% (`masks::local::hue_hdr`, sqrt(Rec. 2020)
+        // Rodrigues rotation): the colored patch shifts hue while gray patches stay
+        // neutral and unchanged, above white too.
+        let shifted = render(&everywhere(LocalAdjust {
+            hue: 60.,
+            ..Default::default()
+        }))?;
+        let (p, q) = (at(&shifted, 5), at(&plain, 5));
+        assert!(
+            (p[0] - q[0]).abs() > 0.05 || (p[1] - q[1]).abs() > 0.05,
+            "{p:?} {q:?}"
+        );
+        for column in [0, 3, 4] {
+            let (p, q) = (at(&shifted, column), at(&plain, column));
+            assert!(
+                p.iter()
+                    .zip(&q)
+                    .all(|(a, b)| (a - b).abs() <= 1e-3 * b.max(0.05)),
+                "{column}: {p:?} {q:?}"
+            );
+        }
+        for (name, adjust, amount) in [
             (
                 "Saturation",
                 LocalAdjust {
-                    saturation: 0.6,
+                    saturation: 0.8,
                     ..Default::default()
                 },
+                1.5,
             ),
             (
                 "Blacks",
@@ -2384,6 +2425,7 @@ mod tests {
                     blacks: -0.3,
                     ..Default::default()
                 },
+                1.,
             ),
             (
                 "Hue",
@@ -2391,9 +2433,12 @@ mod tests {
                     hue: 20.,
                     ..Default::default()
                 },
+                1.5,
             ),
         ] {
-            let error = render(&everywhere(adjust)).unwrap_err().to_string();
+            let mut r = everywhere(adjust);
+            r.masks[0].amount = amount;
+            let error = render(&r).unwrap_err().to_string();
             assert!(error.contains(&format!("A mask's {name}")), "{error}");
         }
         Ok(())

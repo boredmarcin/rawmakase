@@ -219,8 +219,9 @@ near `W* ≈ 8` while its pseudo-scene rises above 1 near white; see
   night streetlamps) before box-reduction to 128 px (`MAX_EDGE`); flat cells (where
   as-shot luminance range `hi - lo <= 1e-4 * max(mean, 1e-6)`, e.g. blown-out skies or
   uniform backgrounds, tested at as-shot white balance so Temp/Tint drags never flip a
-  cell) are excluded from `whites_p99`, while `whites_p01` is taken over all 128 px
-  cells. Plain `p99` stays untouched for HDR positive Whites. When the scene's dynamic
+  cell) are excluded from `whites_p99` (while `hdr_whites_p99` keeps non-flat samples
+  down to 0.2% of cells for HDR positive Whites), and `whites_p01` is taken over all
+  128 px cells. When the scene's dynamic
   range `dr = whites_p99 - whites_p01` is below 5 stops, Camera Raw lifts the stretch
   target by `0.2 * (5 - dr)` stops, capped at `sensor.max(sensor.clamp(-1, 0) + 1)` so
   high-stratum negative-Exposure scenes (`sensor <= 0`) do not over-stretch. In
@@ -236,8 +237,8 @@ near `W* ≈ 8` while its pseudo-scene rises above 1 near white; see
   applied as a scalar gain on `L255 = 0.25 R + 0.50 G + 0.25 B` (preserving channel
   ratios and resolving the steep highlight shoulder near `y = 1`, uploaded to GPU as
   `P_SCENE_NEG_WHITES`); rendered files keep RGBTone negative Whites. An HDR render's
-  positive Whites follows plain `p99` without the limit at the sensor's white
-  ([HDR](hdr.md#what-the-master-renders)).
+  positive Whites follows `hdr_whites_p99` (with the same 5-stop narrow-range lift)
+  without the limit at the sensor's white ([HDR](hdr.md#what-the-master-renders)).
 - **Blacks** composes after the white point and Whites exactly (encoded error 0.0000:
   Blacks maps their output). Negative Blacks maps the photo's darkest level to black
   when it lies above a fixed black point (about 0.016 scene); even a 4-pixel dark spot

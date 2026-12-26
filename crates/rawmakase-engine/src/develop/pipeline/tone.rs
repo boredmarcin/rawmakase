@@ -200,37 +200,6 @@ impl HdrCurves {
         }
     }
 }
-/// A mask's Hue and Saturation `d` on an HDR master's linear display RGB (1 = graphics
-/// white): positive Saturation keeping the color's value (`local::saturate_hdr`),
-/// negative Saturation toward the color's HSL lightness (`local::desaturate_hdr`, on
-/// the light clipped at 0), then Hue on Oklab of the light clipped at 0. Without them
-/// nothing is clipped, so a color outside the display gamut keeps its value and hue.
-fn local_color_hdr(d: &LocalDelta, rgb: [f32; 3]) -> [f32; 3] {
-    let saturation = d[slot::SATURATION];
-    let rgb = if saturation > 0. {
-        mul(
-            crate::camera_profiles::PRO_TO_RGB,
-            local::saturate_hdr(d, mul(crate::camera_profiles::RGB_TO_PRO, rgb)),
-        )
-    } else if saturation < 0. {
-        let pro = mul(crate::camera_profiles::RGB_TO_PRO, rgb).map(|v| v.max(0.));
-        mul(
-            crate::camera_profiles::PRO_TO_RGB,
-            local::desaturate_hdr(d, pro),
-        )
-    } else {
-        rgb
-    };
-    let mut rest = *d;
-    rest[slot::SATURATION] = 0.;
-    if rest[slot::HUE] == 0. && rest[slot::SATURATION] == 0. {
-        return rgb;
-    }
-    lab_to_srgb(local::hue_saturation(
-        &rest,
-        srgb_to_lab(rgb.map(|v| v.max(0.))),
-    ))
-}
 /// Point Color on an HDR master's linear display RGB (1 = graphics white). Camera Raw
 /// 18.7 applies its swatches to each channel taken into color grading's HDR domain
 /// (`color_grade_curves::to_hdr_domain`, 16 times white at 1) and back, where they
@@ -361,11 +330,22 @@ impl HdrFinish {
             }
             None => p,
         };
+        let local_color = local_delta.filter(|d| local::uses(d, &[slot::HUE, slot::SATURATION]));
+        let between_look_and_tone = |p: [f32; 3]| {
+            let p = local_color.map_or(p, |d| local::hue_saturation_hdr(d, p));
+            apply_cp(p)
+        };
         let rgb = match &r.profile {
-            Some(profile) => {
-                profile.finish_hdr_with(scene, &self.tone, self.look.as_ref(), apply_cp)
-            }
-            None => mul(crate::camera_profiles::PRO_TO_RGB, apply_cp(scene)),
+            Some(profile) => profile.finish_hdr_with(
+                scene,
+                &self.tone,
+                self.look.as_ref(),
+                between_look_and_tone,
+            ),
+            None => mul(
+                crate::camera_profiles::PRO_TO_RGB,
+                between_look_and_tone(scene),
+            ),
         };
         let pro = mul(crate::camera_profiles::RGB_TO_PRO, rgb);
         // Contrast follows the profile and its look, as in SDR's color stage, and the
@@ -382,7 +362,6 @@ impl HdrFinish {
             _ => pro,
         };
         let pro = self.curves.as_ref().map_or(pro, |c| c.apply(pro));
-        let local_color = local_delta.filter(|d| local::uses(d, &[slot::HUE, slot::SATURATION]));
         // The color mixer and the black & white mix follow Contrast and the tone
         // curves, as in SDR's color stage.
         let pro = if lut.mixer.is_none()
@@ -390,7 +369,6 @@ impl HdrFinish {
             && lut.rgb_table.is_none()
             && lut.grade.is_none()
             && lut.gray_grid.is_none()
-            && local_color.is_none()
         {
             pro
         } else {
@@ -412,21 +390,15 @@ impl HdrFinish {
                 // Color grading follows the color mixer and a look's RGB table, as in SDR.
                 lut.grade.as_ref().map_or(rgb, |g| g.apply_hdr(rgb))
             };
-            // A mask's Hue and Saturation follow grading, as in SDR, on the unclipped light:
-            // positive Saturation keeping the color's value (`local::saturate_hdr`) and
-            // negative Saturation toward its HSL lightness (`local::desaturate_hdr`), as
-            // Camera Raw 18.7's HDR render of them does at every brightness, and Hue on
-            // Oklab (docs/records/hdr-stage1-results.md#masks).
-            let local_color = |rgb| local_color.map_or(rgb, |d| local_color_hdr(d, rgb));
             let rgb = match &lut.gray_grid {
                 // Black & white: the gray first, then a look's table and grading tone it, as
                 // in SDR (#1187). The gray's luminance is unclipped: SDR renders clip it at
                 // white.
                 Some(g) => {
                     let lookup = crate::develop::color_mixer::Lookup::Hdr(None, None);
-                    toning([crate::develop::black_white::gray_in(g, local_color(rgb), lookup); 3])
+                    toning([crate::develop::black_white::gray_in(g, rgb, lookup); 3])
                 }
-                None => local_color(toning(rgb)),
+                None => toning(rgb),
             };
             mul(crate::camera_profiles::RGB_TO_PRO, rgb).map(|v| v.max(0.))
         };
@@ -1372,48 +1344,56 @@ fn photo_measures_with(
     // For SDR positive Whites (`whites_p99` and `whites_p01`), remove single-pixel
     // point sources via a 3×3 median on the reduced copy, box-reduce to `MAX_EDGE`
     // (128 px), and exclude flat cells (tested at as-shot white balance).
-    let (whites_p99, whites_p01) = if !grid_lum.is_empty() && !rendered && white > 1e-6 {
-        let (bw, bh) = (as_shot_measures.bw, as_shot_measures.bh);
-        let med_s = (cw.max(ch) > edge as usize && cw >= 3 && ch >= 3)
-            .then(|| median_3x3(&grid_lum, cw, ch));
-        let src_s = med_s.as_deref().unwrap_or(&grid_lum);
-        let total_cells = bw * bh;
-        let mut all_cells = Vec::with_capacity(total_cells);
-        let mut kept = Vec::with_capacity(total_cells);
-        for by in 0..bh {
-            let y0 = by * ch / bh;
-            let y1 = ((by + 1) * ch / bh).max(y0 + 1);
-            for bx in 0..bw {
-                let x0 = bx * cw / bw;
-                let x1 = ((bx + 1) * cw / bw).max(x0 + 1);
-                let count = (x1 - x0) * (y1 - y0);
-                let mut sum_s = 0f32;
-                for yy in y0..y1 {
-                    let row = yy * cw;
-                    for xx in x0..x1 {
-                        sum_s += src_s[row + xx];
+    let (whites_p99, hdr_whites_p99, whites_p01) =
+        if !grid_lum.is_empty() && !rendered && white > 1e-6 {
+            let (bw, bh) = (as_shot_measures.bw, as_shot_measures.bh);
+            let med_s = (cw.max(ch) > edge as usize && cw >= 3 && ch >= 3)
+                .then(|| median_3x3(&grid_lum, cw, ch));
+            let src_s = med_s.as_deref().unwrap_or(&grid_lum);
+            let total_cells = bw * bh;
+            let mut all_cells = Vec::with_capacity(total_cells);
+            let mut kept = Vec::with_capacity(total_cells);
+            for by in 0..bh {
+                let y0 = by * ch / bh;
+                let y1 = ((by + 1) * ch / bh).max(y0 + 1);
+                for bx in 0..bw {
+                    let x0 = bx * cw / bw;
+                    let x1 = ((bx + 1) * cw / bw).max(x0 + 1);
+                    let count = (x1 - x0) * (y1 - y0);
+                    let mut sum_s = 0f32;
+                    for yy in y0..y1 {
+                        let row = yy * cw;
+                        for xx in x0..x1 {
+                            sum_s += src_s[row + xx];
+                        }
+                    }
+                    let mean_s = sum_s / count as f32;
+                    all_cells.push(mean_s);
+                    if !as_shot_measures.flat[by * bw + bx] {
+                        kept.push(mean_s);
                     }
                 }
-                let mean_s = sum_s / count as f32;
-                all_cells.push(mean_s);
-                if !as_shot_measures.flat[by * bw + bx] {
-                    kept.push(mean_s);
-                }
             }
-        }
-        let sample = if kept.len() >= 100 && kept.len() * 50 >= total_cells {
-            &mut kept
+            let kth = |vals: &mut Vec<f32>, pct: usize| {
+                let k = (vals.len() - 1) * pct / 100;
+                *vals.select_nth_unstable_by(k, f32::total_cmp).1
+            };
+            let wp99 = if kept.len() >= 100 && kept.len() * 50 >= total_cells {
+                kth(&mut kept, 99)
+            } else {
+                kth(&mut all_cells, 99)
+            };
+            let hwp99 = if kept.len() >= 25 && kept.len() * 500 >= total_cells {
+                kth(&mut kept, 99)
+            } else {
+                kth(&mut all_cells, 99)
+            };
+            let k01 = (all_cells.len() - 1) / 100;
+            let wp01 = *all_cells.select_nth_unstable_by(k01, f32::total_cmp).1;
+            (Some(wp99), Some(hwp99), Some(wp01))
         } else {
-            &mut all_cells
+            (None, None, None)
         };
-        let k99 = (sample.len() - 1) * 99 / 100;
-        let wp99 = *sample.select_nth_unstable_by(k99, f32::total_cmp).1;
-        let k01 = (all_cells.len() - 1) / 100;
-        let wp01 = *all_cells.select_nth_unstable_by(k01, f32::total_cmp).1;
-        (Some(wp99), Some(wp01))
-    } else {
-        (None, None)
-    };
     let lum: &[f32] = active_lum.as_deref().unwrap_or(&grid_lum);
     let min = lum.par_iter().copied().reduce(|| f32::INFINITY, f32::min);
     let p99 = if lum.is_empty() {
@@ -1423,6 +1403,7 @@ fn photo_measures_with(
         kth_largest_par(lum.len(), lum.len() - 1 - k, |i| lum[i])
     };
     let whites_p99 = whites_p99.unwrap_or(p99);
+    let hdr_whites_p99 = hdr_whites_p99.unwrap_or(p99);
     let whites_p01 = whites_p01.unwrap_or(min);
     let dark_slice = unretouched_lum.as_deref().unwrap_or(lum);
     let dark = if dark_slice.is_empty() {
@@ -1476,6 +1457,7 @@ fn photo_measures_with(
         dark: dark.max(2f32.powi(-20)).log2(),
         p99: crate::develop::local_tone::level(p99),
         whites_p99: crate::develop::local_tone::level(whites_p99),
+        hdr_whites_p99: crate::develop::local_tone::level(hdr_whites_p99),
         whites_p01: crate::develop::local_tone::level(whites_p01),
         rendered,
         contrast_pivot,
@@ -2138,13 +2120,14 @@ pub(super) fn curve_input(
 mod tests {
     use super::*;
 
-    /// A mask's positive Saturation in the master keeps a color outside the display
-    /// gamut as `saturate_hdr` renders it: its value and hue are not clipped away.
+    /// A mask's positive Saturation and Hue in the master run directly in linear ProPhoto
+    /// RGB (between `ProfileLookTable` and `ProfileToneCurve`), so wide-gamut colors
+    /// outside display sRGB keep their unclipped value and chroma.
     #[test]
     fn hdr_mask_saturation_keeps_wide_gamut_colours() {
-        use crate::camera_profiles::{PRO_TO_RGB, RGB_TO_PRO};
+        use crate::camera_profiles::PRO_TO_RGB;
         let mut d = [0.; crate::develop::masks::local::LEN];
-        d[slot::SATURATION] = 0.5;
+        d[slot::SATURATION] = 0.75;
         let pro = [3., 0.3, 0.15];
         let rgb = mul(PRO_TO_RGB, pro);
         assert!(
@@ -2152,13 +2135,16 @@ mod tests {
             "{rgb:?} is in the display gamut"
         );
         let expected = local::saturate_hdr(&d, pro);
-        let rendered = mul(RGB_TO_PRO, local_color_hdr(&d, rgb));
-        for c in 0..3 {
-            assert!(
-                (rendered[c] - expected[c]).abs() < 1e-4,
-                "{rendered:?} {expected:?}"
-            );
-        }
+        let rendered = local::hue_saturation_hdr(&d, pro);
+        assert_eq!(rendered, expected);
+        assert!(
+            rendered[0] >= 2.9 && rendered.iter().all(|v| v.is_finite()),
+            "{rendered:?}"
+        );
+        d[slot::HUE] = 30.;
+        let shifted = local::hue_saturation_hdr(&d, pro);
+        assert_eq!(shifted, local::hue_hdr(&d, expected));
+        assert!(shifted.iter().all(|v| v.is_finite()), "{shifted:?}");
     }
 
     /// A channel curve on the diagonal that ends left of white renders its channel as

@@ -1,7 +1,7 @@
-// Camera Raw 18.7's Whites in HDR as log2 gains over log2 scene value, from -14 in
-// steps of 0.25, measured on a linear-profile gray ramp at HDR limit 8 (see
-// hdr_whites.rs). Rows are Whites at WHITES_VALUES; positive Whites is in
-// hdr_whites_positive_data.rs.
+// Camera Raw 18.7's negative Whites in HDR as log2 gains over log2 scene value, from
+// -14 in steps of 0.25, measured on a linear-profile gray ramp at HDR limit 8 (see
+// hdr_whites.rs). Rows are Whites at WHITES_VALUES; positive Whites uses the closed-form
+// Camera Raw 19.0.1 transfer in `hdr_whites.rs`.
 pub(super) const WHITES_FIRST: f32 = -14.0;
 pub(super) const WHITES_STEP: f32 = 0.25;
 pub(super) const WHITES_VALUES: [f32; 3] = [-1.0, -0.5, -0.25];

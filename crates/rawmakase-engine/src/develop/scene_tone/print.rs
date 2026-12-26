@@ -156,6 +156,7 @@ pub(super) fn measures(
         dark: level(measures.dark),
         p99: level(measures.p99),
         whites_p99: level(measures.whites_p99),
+        hdr_whites_p99: level(measures.hdr_whites_p99),
         whites_p01: level(measures.whites_p01),
         rendered: false,
         contrast_pivot: measures.contrast_pivot,

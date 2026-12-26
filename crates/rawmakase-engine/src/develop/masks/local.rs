@@ -283,52 +283,144 @@ pub(crate) fn color_hdr_strength(rgb: [f32; 3]) -> f32 {
 }
 /// Where a mask's Color starts and ends fading out in an HDR master.
 const COLOR_FADE: [f32; 2] = [0.25, 1.];
-/// A mask's positive Saturation in the HDR master, on linear ProPhoto RGB `p`: Camera
-/// Raw 18.7's keeps each color's value (its largest channel) and hue and raises its
-/// HSV saturation as a power of itself, s^(1 − 0.74 k^1.4) at Saturation k, at every
-/// brightness (fitted on the synthetic patches at +50 and +100; on six photos at +50 it
-/// renders within the acceptance rule where SDR's Oklab operator doesn't:
-/// docs/records/hdr-stage1-results.md#masks). Other values are left to
-/// [`hue_saturation`].
+/// A mask's positive Saturation in the HDR master, on linear ProPhoto RGB `p` (after
+/// `ProfileLookTable` and before `ProfileToneCurve`): Camera Raw 19.0.1's PV2012
+/// C¹-smooth HSV operator keeps `v_sm = l_sm + c_sm / 2` and expands chroma by
+/// `1 / (1 - u_eff * (1 - s_sm))`, with red/skin-tone hue protection on `[-60°, 45°]`.
+/// When `k * w` exceeds `5/6` (e.g. `CorrectionAmount > 1` or overlapping masks), a
+/// smooth exponential cap keeps the denominator positive.
 pub(crate) fn saturate_hdr(d: &LocalDelta, p: [f32; 3]) -> [f32; 3] {
     let k = d[slot::SATURATION];
     if k <= 0. {
         return p;
     }
-    let max = p.into_iter().fold(f32::NEG_INFINITY, f32::max);
-    let min = p.into_iter().fold(f32::INFINITY, f32::min);
-    if max <= 0. || min >= max {
+    let [r, g, b] = p.map(|v| v.max(0.));
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let diff = mx - mn;
+    if mx <= 0. || !mx.is_finite() || diff <= 1e-12 {
         return p;
     }
-    let s = 1. - min.max(0.) / max;
-    if s <= 1e-6 {
+    let md = r + g + b - mx - mn;
+    let t = ((md - mn) / diff).clamp(0., 1.);
+    let t1 = t * (1. - t);
+    let l_sm = 0.5 * (mx + mn) + 0.25 * diff * t1 * (1. - 2. * t);
+    let c_sm = diff * (1. - 0.5 * t1);
+    let v_sm = l_sm + 0.5 * c_sm;
+    if v_sm <= 1e-12 {
         return p;
     }
-    let to = s.powf(1. - SATURATE_SCALE * k.min(1.).powf(SATURATE_POWER));
-    let scale = to / s;
-    p.map(|v| max - (max - v) * scale)
+    let s_sm = (c_sm / v_sm).clamp(0., 1.);
+    // Standard ProPhoto HSV hue in [-180°, 180°).
+    let mut h = if mx == r {
+        60. * ((g - b) / diff)
+    } else if mx == g {
+        60. * (2. + (b - r) / diff)
+    } else {
+        60. * (4. + (r - g) / diff)
+    };
+    if h >= 180. {
+        h -= 360.;
+    } else if h < -180. {
+        h += 360.;
+    }
+    let skin = if (-60. ..0.).contains(&h) {
+        (h + 60.) / 60.
+    } else if (0. ..=30.).contains(&h) {
+        1.
+    } else if h > 30. && h < 45. {
+        (45. - h) / 15.
+    } else {
+        0.
+    };
+    let tv = (v_sm * 16.).min(1.);
+    let shadow = tv * (2. - tv);
+    let w = (5. / 6.) * shadow * (1. - 0.5 * skin * (1. - s_sm * s_sm));
+    let u = k * w;
+    let u_eff = if u <= 5. / 6. {
+        u
+    } else {
+        1. - (1. / 6.) * (-2.06 * (u - 5. / 6.)).exp()
+    };
+    let a = 1. / (1. - u_eff * (1. - s_sm)).max(1e-4);
+    [r, g, b].map(|v| (v_sm + a * (v - v_sm)).max(0.))
 }
-/// A mask's negative Saturation in the HDR master, on linear ProPhoto RGB `p`, not
-/// negative: Camera Raw 18.7's blends each channel toward the color's HSL lightness,
-/// the mean of its largest and smallest channels, by 1 + Saturation, at every
-/// brightness (on the synthetic patches at −50 within 0.001 stop median of Camera
-/// Raw's, and on six photos at −25, −50 and −100 within the acceptance rule where
-/// SDR's Oklab operator isn't: docs/records/hdr-stage1-results.md#masks). Other values
-/// are left to [`saturate_hdr`] and [`hue_saturation`].
+/// A mask's negative Saturation in the HDR master, on linear ProPhoto RGB `p` (after
+/// `ProfileLookTable` and before `ProfileToneCurve`): blends each channel toward
+/// PV2012's C¹-smooth HSL lightness `l_sm` by `(1 + k).max(0)`.
 pub(crate) fn desaturate_hdr(d: &LocalDelta, p: [f32; 3]) -> [f32; 3] {
     let k = d[slot::SATURATION];
     if k >= 0. {
         return p;
     }
-    let max = p.into_iter().fold(0f32, f32::max);
-    let min = p.into_iter().fold(f32::INFINITY, f32::min);
-    let lightness = (max + min) / 2.;
+    let [r, g, b] = p.map(|v| v.max(0.));
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    if !mx.is_finite() {
+        return p;
+    }
+    let diff = mx - mn;
+    let l_sm = if diff > 1e-12 {
+        let md = r + g + b - mx - mn;
+        let t = ((md - mn) / diff).clamp(0., 1.);
+        0.5 * (mx + mn) + 0.25 * diff * t * (1. - t) * (1. - 2. * t)
+    } else {
+        0.5 * (mx + mn)
+    };
     let keep = (1. + k).max(0.);
-    p.map(|v| lightness + (v - lightness) * keep)
+    [r, g, b].map(|v| l_sm + (v - l_sm) * keep)
 }
-/// [`saturate_hdr`]'s exponent's scale and power in the Saturation slider (0 to 1).
-const SATURATE_SCALE: f32 = 0.74;
-const SATURATE_POWER: f32 = 1.4;
+/// A mask's Hue in the HDR master, on linear ProPhoto RGB `p` (after `ProfileLookTable`
+/// and Mask Saturation, before `ProfileToneCurve`): Camera Raw 19.0.1 rotates
+/// `sqrt(max(rgb_rec2020, 0))` around the neutral axis `(1, 1, 1)/√3` by `d[slot::HUE]`
+/// degrees and squares back, preserving `R + G + B` in linear Rec. 2020.
+pub(crate) fn hue_hdr(d: &LocalDelta, p: [f32; 3]) -> [f32; 3] {
+    let deg = d[slot::HUE];
+    if deg == 0. {
+        return p;
+    }
+    let x = crate::color::rec2020::prophoto_to_rec2020(p);
+    let x_pos = x.map(|v| v.max(0.));
+    let sum_in = x_pos[0] + x_pos[1] + x_pos[2];
+    if sum_in <= 1e-12 {
+        return p;
+    }
+    let z = x_pos.map(f32::sqrt);
+    let (s, c) = deg.to_radians().sin_cos();
+    let mean = (z[0] + z[1] + z[2]) / 3.;
+    let k = s * (1. / 3f32.sqrt());
+    // R(theta) * z = mean + c * (z - mean) + k * [z2 - z1, z0 - z2, z1 - z0]
+    let zr = [
+        mean + c * (z[0] - mean) + k * (z[2] - z[1]),
+        mean + c * (z[1] - mean) + k * (z[0] - z[2]),
+        mean + c * (z[2] - mean) + k * (z[1] - z[0]),
+    ];
+    let clamped = zr[0] < 0. || zr[1] < 0. || zr[2] < 0.;
+    let mut y = zr.map(|v| {
+        let v = v.max(0.);
+        v * v
+    });
+    if clamped {
+        let sum_out = y[0] + y[1] + y[2];
+        if sum_out > 1e-12 {
+            let scale = sum_in / sum_out;
+            y = y.map(|v| v * scale);
+        }
+    }
+    crate::color::rec2020::rec2020_to_prophoto(y).map(|v| v.max(0.))
+}
+/// A mask's Saturation then Hue in the HDR master, on linear ProPhoto RGB `p` (after
+/// `ProfileLookTable` and before `ProfileToneCurve`).
+pub(crate) fn hue_saturation_hdr(d: &LocalDelta, p: [f32; 3]) -> [f32; 3] {
+    let p = if d[slot::SATURATION] > 0. {
+        saturate_hdr(d, p)
+    } else if d[slot::SATURATION] < 0. {
+        desaturate_hdr(d, p)
+    } else {
+        p
+    };
+    hue_hdr(d, p)
+}
 /// Local Hue (degrees) and Saturation on Oklab.
 pub(crate) fn hue_saturation(d: &LocalDelta, mut lab: [f32; 3]) -> [f32; 3] {
     let (hue, saturation) = (d[slot::HUE], d[slot::SATURATION]);
@@ -346,38 +438,79 @@ pub(crate) fn hue_saturation(d: &LocalDelta, mut lab: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The master's mask Saturation keeps a color's value and hue: its largest
-    /// channel stays, and the others move away from it in proportion. A gray and
-    /// negative Saturation are left alone.
+    /// Positive HDR mask Saturation follows Camera Raw 19.0.1's PV2012 C¹-smooth HSV
+    /// law: preserves `v_sm`, applies skin-tone protection on `[-60°, 45°]`, rolls off
+    /// smoothly below `v_sm = 1/16`, is scale-invariant above `1/16`, and leaves grays
+    /// and negative Saturation untouched.
     #[test]
     fn hdr_saturation_keeps_a_colours_value_and_hue() {
         let mut d = [0.; LEN];
         d[slot::SATURATION] = 0.5;
-        // Value 3 (above white), saturation 0.5, the middle channel halfway.
-        let p = [3., 2.25, 1.5];
+        // Pure green primary (t = 0 -> v_sm = max, s_sm = 0.3, h = 120° outside skin band).
+        let p = [2.1, 3.0, 2.1];
         let q = saturate_hdr(&d, p);
-        assert_eq!(q[0], 3.);
-        let s = 1. - q[2] / q[0];
-        let expected = 0.5f32.powf(1. - 0.74 * 0.5f32.powf(1.4));
-        assert!((s - expected).abs() < 1e-5, "{s} {expected}");
-        assert!(((q[0] - q[1]) / (q[0] - q[2]) - 0.5).abs() < 1e-5);
+        assert!((q[1] - 3.0).abs() < 1e-5, "{q:?}");
+        let expected_a = 1. / (1. - 0.5 * (5. / 6.) * (1. - 0.3));
+        let expected_rb = 3.0 + expected_a * (2.1 - 3.0);
+        assert!(
+            (q[0] - expected_rb).abs() < 1e-4 && (q[2] - expected_rb).abs() < 1e-4,
+            "{q:?}"
+        );
+        // Scale-invariant above 1/16 across HDR stops.
+        let bright = saturate_hdr(&d, p.map(|v| v * 4.));
+        assert!(
+            (0..3).all(|c| (bright[c] - q[c] * 4.).abs() < 1e-3),
+            "{bright:?}"
+        );
+        // Skin-tone protection at h = 0° (pure red) reduces boost relative to green.
+        let red = [3.0, 2.1, 2.1];
+        let q_red = saturate_hdr(&d, red);
+        assert!(
+            q_red[1] > q[0],
+            "red skin-tone should boost less: {q_red:?} vs {q:?}"
+        );
+        // Shadow rolloff below 1/16: at v_sm = 1/32 (t = 0.5), shadow = 0.75.
+        let dark = [0.7 / 32., 1. / 32., 0.7 / 32.];
+        let q_dark = saturate_hdr(&d, dark);
+        let a_dark = 1. / (1. - 0.5 * (5. / 6.) * 0.75 * (1. - 0.3));
+        assert!(
+            (q_dark[0] - (1. / 32. + a_dark * (-0.3 / 32.))).abs() < 1e-5,
+            "{q_dark:?}"
+        );
+        // Gray and negative Saturation are left alone; near-neutral ULPs and +Inf stay safe.
         assert_eq!(saturate_hdr(&d, [2.; 3]), [2.; 3]);
+        let near_gray = [16.0, 16.0, f32::from_bits(16.0f32.to_bits() + 1)];
+        let q_near = saturate_hdr(&d, near_gray);
+        assert!(
+            q_near
+                .iter()
+                .all(|v| v.is_finite() && (v - 16.0).abs() < 1e-4),
+            "{q_near:?}"
+        );
+        assert!(
+            !saturate_hdr(&d, [f32::INFINITY, 1.0, 0.5])
+                .iter()
+                .any(|v| v.is_nan())
+        );
         d[slot::SATURATION] = -0.5;
         assert_eq!(saturate_hdr(&d, p), p);
+        assert!(
+            !desaturate_hdr(&d, [f32::INFINITY, 1.0, 0.5])
+                .iter()
+                .any(|v| v.is_nan())
+        );
     }
-    /// The master's negative mask Saturation blends toward the HSL lightness,
-    /// (max + min) / 2, by 1 + Saturation, at any brightness: the lightness stays, the
-    /// channels' spread halves at −50, and −100 leaves the lightness's gray.
+    /// Negative HDR mask Saturation blends toward PV2012's C¹-smooth HSL lightness `l_sm`
+    /// by `(1 + k).max(0)` at any brightness (no shadow rolloff).
     #[test]
     fn hdr_desaturation_blends_toward_the_hsl_lightness() {
         let mut d = [0.; LEN];
         d[slot::SATURATION] = -0.5;
+        // t = 0.5 -> l_sm == (max + min) / 2.
         let p = [0.6, 0.45, 0.3];
         let q = desaturate_hdr(&d, p);
-        let mid = |c: [f32; 3]| {
-            (c.into_iter().fold(0f32, f32::max) + c.into_iter().fold(f32::INFINITY, f32::min)) / 2.
-        };
-        assert!((mid(q) - mid(p)).abs() < 1e-6, "{q:?}");
+        let mid = 0.45f32;
+        assert!(((q[0] + q[2]) / 2. - mid).abs() < 1e-6, "{q:?}");
         assert!(((q[0] - q[2]) / (p[0] - p[2]) - 0.5).abs() < 1e-6, "{q:?}");
         let bright = desaturate_hdr(&d, p.map(|v| v * 8.));
         assert!(
@@ -385,13 +518,52 @@ mod tests {
             "{bright:?}"
         );
         d[slot::SATURATION] = -1.;
-        assert!(
-            desaturate_hdr(&d, p)
-                .iter()
-                .all(|v| (v - mid(p)).abs() < 1e-6)
-        );
+        assert!(desaturate_hdr(&d, p).iter().all(|v| (v - mid).abs() < 1e-6));
         d[slot::SATURATION] = 0.5;
         assert_eq!(desaturate_hdr(&d, p), p);
+    }
+    /// HDR mask Hue rotates `sqrt(max(rgb_rec2020, 0))` around `(1, 1, 1)/√3`, preserving
+    /// Rec. 2020 channel sum, level invariance across HDR stops, neutral grays, and
+    /// composition (`R(θ) R(-θ) == I` on unclipped colors).
+    #[test]
+    fn hdr_hue_rotates_sqrt_rec2020_and_is_level_invariant() {
+        let mut d = [0.; LEN];
+        let p = [0.8, 0.4, 0.25];
+        // 0° and ±360° are the identity; grays stay unchanged at any angle.
+        assert_eq!(hue_hdr(&d, p), p);
+        d[slot::HUE] = 360.;
+        let round = hue_hdr(&d, p);
+        assert!((0..3).all(|c| (round[c] - p[c]).abs() < 1e-5), "{round:?}");
+        d[slot::HUE] = 60.;
+        let gray = hue_hdr(&d, [2.5; 3]);
+        assert!((0..3).all(|c| (gray[c] - 2.5).abs() < 1e-3), "{gray:?}");
+        // Level invariance across 4 stops above white.
+        let q = hue_hdr(&d, p);
+        let q_hdr = hue_hdr(&d, p.map(|v| v * 8.));
+        assert!(
+            (0..3).all(|c| (q_hdr[c] - q[c] * 8.).abs() < 1e-4),
+            "{q:?} {q_hdr:?}"
+        );
+        // Rec. 2020 R + G + B conservation and +60° then -60° round-trip.
+        let r20_in = crate::color::rec2020::prophoto_to_rec2020(p);
+        let r20_out = crate::color::rec2020::prophoto_to_rec2020(q);
+        let sum = |v: [f32; 3]| v[0] + v[1] + v[2];
+        assert!(
+            (sum(r20_out) - sum(r20_in)).abs() < 1e-4,
+            "{r20_in:?} {r20_out:?}"
+        );
+        d[slot::HUE] = -60.;
+        let back = hue_hdr(&d, q);
+        assert!(
+            (0..3).all(|c| (back[c] - p[c]).abs() < 1e-4),
+            "{back:?} vs {p:?}"
+        );
+        // Combined operator runs Saturation before Hue.
+        d[slot::SATURATION] = 0.75;
+        d[slot::HUE] = 30.;
+        let combined = hue_saturation_hdr(&d, p);
+        let sat_then_hue = hue_hdr(&d, saturate_hdr(&d, p));
+        assert_eq!(combined, sat_then_hue);
     }
     #[test]
     // 0.318 is a measured ratio, not 1/π.
