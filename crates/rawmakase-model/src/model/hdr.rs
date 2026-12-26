@@ -258,8 +258,8 @@ const MASK_DEHAZE_MIN: f32 = -0.5;
 /// (the SDR operators, unclipped),
 /// Point Color (its swatches in color grading's HDR domain),
 /// masks whose sliders are Temp, Tint, Exposure, Contrast, Highlights, Shadows, Whites,
-/// Texture, Color, Sharpness and Noise, Color Grading and Point Tone Curves up to Amount
-/// 100% (within the global point-curve bounds), Saturation within
+/// Texture, Color, Sharpness and Noise, Hue up to Amount 100%, Color Grading and Point
+/// Tone Curves up to Amount 100% (within the global point-curve bounds), Saturation within
 /// [`masked_saturation_measured`], Clarity and Dehaze within [`masked_clarity_measured`]
 /// and [`masked_dehaze_measured`],
 /// camera profiles
@@ -296,13 +296,14 @@ fn check(r: &super::recipe::Recipe, fold: bool) -> Result<()> {
     }
     if let Some(name) = r.masks.iter().filter(|g| g.is_active()).find_map(|g| {
         unrendered_mask_slider(&g.adjust)
+            .or_else(|| unrendered_mask_hue(g.adjust.hue, g.amount))
             .or_else(|| unrendered_mask_grading(&g.adjust.grading, g.amount))
             .or_else(|| unrendered_mask_curve(&g.curves, g.amount))
     }) {
         anyhow::bail!("A mask's {name} is not supported in HDR yet");
     }
     if !masked_saturation_measured(&r) {
-        anyhow::bail!("A mask's Saturation above +50 is not supported in HDR yet");
+        anyhow::bail!("A mask's Saturation above +100 is not supported in HDR yet");
     }
     if !masked_clarity_measured(&r) {
         anyhow::bail!(
@@ -390,18 +391,23 @@ fn unmeasured(r: &super::recipe::Recipe) -> Option<&'static str> {
 
 /// The first slider of a mask's adjustment that the HDR master doesn't render, by its
 /// Lightroom name (docs/hdr.md#masks). A mask renders in the master with Temp and Tint,
-/// Exposure, Contrast, Highlights, Shadows, Whites, Texture, Color, Color Grading (in
-/// the normalized HDR tone-curve encoding), Point Tone Curves (within the global point
-/// curve bounds), Sharpness and Noise. Camera Raw 18.7's HDR mask Blacks follows
-/// neither the SDR mask's curves nor the global slider's
-/// (docs/records/hdr-stage1-results.md#masks); SDR's Hue rotation is further from
-/// Camera Raw's above white than the SDR rendition is below it. A mask's Saturation,
-/// Clarity and Dehaze are bounded ([`masked_saturation_measured`],
-/// [`masked_clarity_measured`], [`masked_dehaze_measured`]).
+/// Exposure, Contrast, Highlights, Shadows, Whites, Texture, Color, Hue (up to Amount
+/// 100%), Color Grading (in the normalized HDR tone-curve encoding), Point Tone Curves
+/// (within the global point curve bounds), Sharpness and Noise. Camera Raw 18.7's HDR
+/// mask Blacks follows neither the SDR mask's curves nor the global slider's
+/// (docs/records/hdr-stage1-results.md#masks). A mask's Saturation, Clarity and Dehaze
+/// are bounded ([`masked_saturation_measured`], [`masked_clarity_measured`],
+/// [`masked_dehaze_measured`]).
 fn unrendered_mask_slider(a: &crate::model::masks::LocalAdjust) -> Option<&'static str> {
-    [("Blacks", a.blacks != 0.), ("Hue", a.hue != 0.)]
+    [("Blacks", a.blacks != 0.)]
         .into_iter()
         .find_map(|(name, used)| used.then_some(name))
+}
+
+/// Why a mask's Hue cannot render in HDR: Camera Raw caps `CorrectionAmount` at 100%
+/// for `LocalHue`, while `LocalAdjust::delta` scales linearly above 100% for SDR.
+fn unrendered_mask_hue(hue: f32, amount: f32) -> Option<&'static str> {
+    (amount > 1. + 1e-5 && hue != 0.).then_some("Hue at Amount above 100%")
 }
 
 /// Why a mask's Color Grading cannot render in HDR: `Amount` above 100% extrapolates
@@ -445,15 +451,15 @@ fn unrendered_mask_curve(
 }
 
 /// The most Saturation (0 to 1) the masks add to a pixel in the HDR master, which
-/// raises a color's saturation keeping its value, as Camera Raw's HDR mask Saturation
-/// does: at +50 on six photos it is within the acceptance rule; at +75 and +100 on the
-/// same photos it is further from Camera Raw above white than the SDR rendition is below
-/// it. Negative Saturation renders down to −100, toward the color's HSL lightness, as
-/// Camera Raw's (docs/records/hdr-stage1-results.md#masks).
-const MASK_SATURATION_MEASURED: f32 = 0.5;
+/// follows Camera Raw 19.0.1's PV2012 C¹-smooth linear ProPhoto HSV operator (with
+/// red/skin-tone protection and shadow rolloff below 1/16) before `ProfileToneCurve`:
+/// verified up to +100 on synthetic patches, validation and holdout photos
+/// (docs/records/hdr-stage1-results.md#masks). Negative Saturation renders down to
+/// −100, toward PV2012's C¹-smooth HSL lightness.
+const MASK_SATURATION_MEASURED: f32 = 1.0;
 
 /// Whether the masks' Saturation stays in the range measured for the master: their
-/// positive Saturation up to +50, overlapping masks added. As for Clarity, each active
+/// positive Saturation up to +100, overlapping masks added. As for Clarity, each active
 /// mask's Saturation at its Amount is taken as reaching every pixel; negative masks
 /// render at any amount.
 fn masked_saturation_measured(r: &super::recipe::Recipe) -> bool {
@@ -875,12 +881,10 @@ mod tests {
         }];
         assert!(check_recipe(&masked).is_ok());
         type Slider = fn(&mut crate::model::masks::LocalAdjust);
-        let refused: [(&str, Slider); 5] = [
+        let refused: [(&str, Slider); 3] = [
             ("Blacks", |a| a.blacks = -0.2),
             ("Clarity", |a| a.clarity = -0.2),
             ("Dehaze", |a| a.dehaze = -0.6),
-            ("Hue", |a| a.hue = 10.),
-            ("Saturation", |a| a.saturation = 0.6),
         ];
         for (name, set) in refused {
             let mut edit = masked.clone();
@@ -888,6 +892,19 @@ mod tests {
             let error = check_recipe(&edit).unwrap_err().to_string();
             assert!(error.contains(&format!("A mask's {name}")), "{error}");
         }
+        // Mask Hue renders in HDR across ±180° up to Amount 100%; Amount above 100% is
+        // refused.
+        let mut mask_hue = masked.clone();
+        mask_hue.masks[0].adjust.hue = 30.;
+        assert!(check_recipe(&mask_hue).is_ok());
+        mask_hue.masks[0].adjust.hue = -180.;
+        assert!(check_recipe(&mask_hue).is_ok());
+        mask_hue.masks[0].amount = 1.5;
+        let error = check_recipe(&mask_hue).unwrap_err().to_string();
+        assert!(
+            error.contains("A mask's Hue at Amount above 100%"),
+            "{error}"
+        );
         // Mask Color Grading (tint, luminance, blending, balance) renders in HDR up to
         // Amount 100%; Amount above 100% is refused.
         let mut mask_grade = masked.clone();
@@ -904,17 +921,17 @@ mod tests {
             error.contains("A mask's Color Grading at Amount above 100%"),
             "{error}"
         );
-        // Saturation renders from −100 to +50, positive masks added.
+        // Saturation renders from −100 to +100, positive masks added.
         let mut saturation = masked.clone();
-        saturation.masks[0].adjust.saturation = 0.5;
+        saturation.masks[0].adjust.saturation = 1.0;
         assert!(check_recipe(&saturation).is_ok());
         let mut less = saturation.clone();
         less.masks[0].adjust.saturation = -1.;
         assert!(check_recipe(&less).is_ok());
         let mut more = saturation.clone();
-        more.masks[0].adjust.saturation = 0.6;
+        more.masks[0].amount = 1.2;
         let error = check_recipe(&more).unwrap_err().to_string();
-        assert!(error.contains("A mask's Saturation above +50"), "{error}");
+        assert!(error.contains("A mask's Saturation above +100"), "{error}");
         let mut second = saturation.masks[0].clone();
         second.adjust.saturation = 0.2;
         second.amount = 0.5;

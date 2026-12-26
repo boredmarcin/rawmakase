@@ -2684,6 +2684,128 @@ the photos):
   `Fujifilm FinePix HS30EXR Adobe Standard.dcp`). The HS30EXR profile's tone curve
   itself stays refused in HDR per Round 2.
 
+### Hard HDR operators calibrated and measured (2026-12-26)
+
+Reverse-engineered and evaluated the four hard remaining HDR operators tracked in
+#1048 against Camera Raw 19.0.1 on synthetic DNG probes, the six frozen validation
+photos (`family`), and six holdout photos (`X100V`, `Z50 II`, `Z5 II`, `S1M2ES`,
+`Pentax K-1 II`, `A7R IV`). All photo scores below use the Stage 1 rule (effect over
+base in luminance stops on the shared below-white mask, HDR above-white effect
+against SDR below-white, and added mean ΔE_ITP).
+
+#### Mask Hue (`±1..±100`, up to Amount 100%) — PASSES, refusal lifted
+
+Probing synthetic HDR color cubes (`cube_lin.dng`, `cube_acr3.dng`, `cube_look.dng`
+at HDR levels `0.25..4.0`) across `±15°, ±30°, +60°, ±90°, +180°` identified Camera
+Raw 19.0.1's exact HDR Mask Hue operator (`masks::local::hue_hdr`): convert linear
+ProPhoto RGB to linear Rec. 2020, take `z = sqrt(max(x, 0))`, apply a 3D Rodrigues
+rotation around `(1, 1, 1)/√3` by the slider angle in degrees, clamp negative
+components to zero, square back, rescale to conserve `R + G + B` when clamped, and
+convert back to linear ProPhoto RGB. It runs after `ProfileLookTable` and Mask
+Saturation, and before `ProfileToneCurve` and Contrast.
+
+- **Synthetic cubes** (linear, ACR3 tone curve, Adobe Color look): `0.000064–0.000078`
+  median relative error and `0.06–0.14` mean ΔE_ITP across all tested angles and HDR
+  levels.
+- **Photos (Stage 1):**
+
+| Split & setting | HDR bw med / p95 | SDR bw med / p95 | HDR aw med / p95 | HDR ΔE add | SDR ΔE add | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| Validation (6) `mask-hue+30` | `0.004 / 0.018` | `0.035 / 0.095` | `0.004 / 0.013` | `+0.12` | `+7.01` | PASS |
+| Holdout (6) `mask-hue+30` | `0.006 / 0.031` | `0.041 / 0.096` | `0.003 / 0.010` | `−0.06` | `+2.88` | PASS |
+| Holdout (6) `mask-hue-60` | `0.012 / 0.063` | `0.132 / 0.322` | `0.008 / 0.021` | `+0.66` | `+7.65` | PASS |
+| Holdout (6) `mask-hue+100` | `0.011 / 0.041` | `0.043 / 0.216` | `0.003 / 0.014` | `+0.23` | `+8.13` | PASS |
+
+Amount above 100% stays refused (`"A mask's Hue at Amount above 100% …"`) because
+Camera Raw caps `CorrectionAmount` at `1.0` for `LocalHue`, whereas SDR scales
+linearly above `1.0`.
+
+#### Mask Saturation `> +50` (`−100..+100`) — PASSES, refusal lifted to `+100`
+
+Probing the same synthetic HDR cubes plus a dark shadow probe (`dark_sat.dng`,
+`0.002..0.5`) identified Camera Raw 19.0.1's PV2012 C1-smooth linear ProPhoto
+HSV/HSL operator (`masks::local::saturate_hdr`, `masks::local::desaturate_hdr`),
+running after `ProfileLookTable` and before Mask Hue and `ProfileToneCurve`. Negative
+Saturation blends each channel linearly toward the smooth HSL lightness `l_sm` with no
+shadow rolloff. Positive Saturation scales `(p − v_sm)` by `1 / (1 − u_eff · (1 − s_sm))`,
+with red/skin-tone protection on `[−60°, 45°]`, a quadratic shadow rolloff
+`tv · (2 − tv)` for `tv = min(16 · v_sm, 1)` below `v_sm = 1/16`, and a smooth cap
+above `5/6`.
+
+- **Synthetic cubes & shadow probe**: `0.000039–0.000077` median relative error,
+  `0.013–0.047` mean ΔE_ITP. Including the shadow rolloff cut `mask-sat+100`
+  validation ΔE add from `+10.77` to `+2.04`.
+- **Photos (Stage 1):**
+
+| Split & setting | HDR bw med / p95 | SDR bw med / p95 | HDR aw med / p95 | HDR ΔE add | SDR ΔE add | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| Validation (6) `mask-sat-100` | `0.008 / 0.031` | `0.233 / 0.546` | `0.011 / 0.046` | `−0.59` | `+7.09` | PASS |
+| Validation (6) `mask-sat-50` | `0.005 / 0.016` | `0.116 / 0.249` | `0.004 / 0.022` | `−0.37` | `+2.72` | PASS |
+| Validation (6) `mask-sat+50` | `0.002 / 0.008` | `0.021 / 0.063` | `0.004 / 0.023` | `+0.35` | `+5.50` | PASS |
+| Validation (6) `mask-sat+75` | `0.004 / 0.016` | `0.034 / 0.109` | `0.007 / 0.035` | `+0.81` | `+7.47` | PASS |
+| Validation (6) `mask-sat+100` | `0.008 / 0.036` | `0.053 / 0.183` | `0.032 / 0.108` | `+2.04` | `+9.39` | PASS |
+| Holdout (6) `mask-sat+75` | `0.009 / 0.073` | `0.059 / 0.451` | `0.009 / 0.021` | `+1.61` | `+6.05` | PASS |
+| Holdout (6) `mask-sat+100` | `0.017 / 0.238` | `0.095 / 0.808` | `0.034 / 0.101` | `+6.55` | `+11.86` | PASS |
+
+`MASK_SATURATION_MEASURED` is lifted from `0.5` to `1.0` (`+100`). Overlapping masks
+whose combined Saturation exceeds `+100` stay refused.
+
+#### Positive Whites `> +50` — analytic operator shipped for `0..+50`, refusal `> +50` kept
+
+Synthetic ramp and color-patch probes (144 patches) revealed Camera Raw 19.0.1's exact
+closed-form HDR positive Whites law (`0.000039–0.000096` median relative error):
+
+- Keyed on `S = L255(rgb) = 0.25 R + 0.50 G + 0.25 B` rather than ProPhoto Y.
+- Applied **before** the default black toe (`hdr_toe` + `default_black`), so
+  `dark_key` is stretched through positive Whites before computing `default_black`.
+- Closed-form gain `1 + A · S / (S + 1)` with `A₁₀₀(L) = (4 / min(L, 2))² − 1`
+  (plateauing from `L = 2` up) and `1 + A(w, L) = (1 + A₁₀₀(L))^(w^1.409)`, replacing
+  the PQ-clamped 85 KB table (`hdr_whites_positive_data.rs`).
+- Per-photo level `hdr_whites_level` uses the non-flat 99th-percentile grid luminance
+  `hdr_whites_p99` (`>= 25` cells and `>= 0.2%`, leaving SDR `whites_p99` unchanged)
+  plus narrow-DR lift `0.2 · (5 − dr).max(0)`.
+
+| Split & setting | HDR bw med / p95 | SDR bw med / p95 | HDR aw med / p95 | HDR ΔE add | SDR ΔE add | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| Validation (6) `whites+50` | `0.002 / 0.006` | — | `0.010 / 0.039` | `+0.10` | — | PASS (improved from `+0.45`) |
+| Holdout (6) `whites+50` | `0.018 / 0.080` | — | `0.047 / 0.121` | `+0.69` | — | PASS |
+| All 24 photos `whites+75` | `0.012 / 0.053` | `0.018 / 0.051` | `0.026 / 0.119` | `+0.86` | `+0.60` | MISS (`aw p95`) |
+| All 24 photos `whites+100` | `0.037 / 0.110` | `0.045 / 0.119` | `0.043 / 0.084` | `+1.27` | `+1.51` | PASS (aggregate only) |
+| Holdout (6) `whites+75` | `0.045 / 0.168` | `0.035 / 0.094` | `0.068 / 0.233` | `+2.75` | `+1.01` | MISS |
+| Holdout (6) `whites+100` | `0.062 / 0.259` | `0.078 / 0.227` | `0.068 / 0.344` | `+6.51` | `+1.96` | MISS |
+
+Although the analytic formula cuts Round 2's `+100` error by 2–3.5× and passes
+`+100` in aggregate across all 24 photos, holdout misses at both `+75` and `+100`
+(driven by per-photo `hdr_whites_p99` anchor error of `0.25–0.36` stop on `X100V` and
+`Z50 II` and lens-distortion crop shift on `S1M2ES`). Switching the grid measure to
+`L255` with a `3.5`-stop DR threshold was also tested and abandoned after severely
+regressing `A1_full_compressed` (`0.006 → 0.504` stop). Per Stage 1,
+`POSITIVE_WHITES_MEASURED` stays `0.5` (`Whites > +50` stays refused), while `0..+50`
+ships the cleaner, more accurate closed-form CPU + GPU operator.
+
+#### Clarity beyond `±50` (`+75`, `+100`, `−75`, `−100`) — stays refused
+
+- **Positive (`+75`, `+100`):** Synthetic step-edge/texture probes (`edge_lin.dng`,
+  `edge_acr3.dng`) and validation photos show Camera Raw runs the **identical** S3
+  positive Clarity operator in HDR and SDR (`0.000` stop median difference below
+  white, even on photos with zero pixels above `0.53`). RAWmakase's misses at `+100`
+  on validation (`bw H: 0.178/0.546` vs `S: 0.169/0.528`, `ΔE +8.07` vs `+6.72`) and
+  at `+75`/`+100` on holdout occur because SDR's white-point shoulder compresses away
+  ~25% of `clarity_rule.rs`'s own S3 error while HDR exposes it uncompressed.
+- **Negative (`−75`, `−100`):** Captured Camera Raw 19.0.1 validation references
+  (6 photos):
+
+| Split & setting | HDR bw med / p95 | SDR bw med / p95 | HDR aw med / p95 | HDR ΔE add | SDR ΔE add | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| Validation (6) `clarity-75` | `0.080 / 0.386` | `0.077 / 0.375` | `0.023 / 0.291` | `+3.24` | `+3.09` | MISS (`bw p95`) |
+| Validation (6) `clarity-100` | `0.096 / 0.464` | `0.091 / 0.444` | `0.029 / 0.353` | `+3.79` | `+3.62` | MISS (`bw p95`) |
+
+Worst-5% diagnostics across validation photos showed opposite-direction and
+opposite-sign residuals across scenes (`clarity.rs`'s 2-stop bilateral filter fails to
+bridge 3–5 stop HDR edges). Fixing either positive or negative Clarity beyond `±50`
+requires replacing the underlying SDR Clarity operators, which is out of scope while
+keeping SDR rendering bit-identical. `CLARITY_MEASURED` stays `0.5`.
+
 ### Decisions
 
 - **When a refused control renders** (2026-11-11). A control the master refuses
@@ -2840,7 +2962,8 @@ the photos):
 
 ## Open
 
-- Whites above +50 (not a gain of one photo level: [Whites](#whites)) and Highlights
+- Whites above +50 (closed-form operator calibrated, but per-photo anchor still misses
+  holdout at +75 and +100: [Hard HDR operators calibrated and measured (2026-12-26)](#hard-hdr-operators-calibrated-and-measured-2026-12-26)) and Highlights
   in HDR (a rule trained on HDR targets:
   [Highlights and Shadows](#highlights-and-shadows)); Point Color on photos and on the GPU's HDR preview
   ([Point Color](#point-color)).
@@ -2856,7 +2979,7 @@ the photos):
   tiles) ([Vignette and grain](#vignette-and-grain)). (Darkening vignette Highlights now
   renders in S3/S4.)
 - Refine Saturation below 50% in HDR ([Tone curves](#tone-curves)).
-- Masks: a mask's Blacks, Hue and Saturation above +50, Color Grading and Point Tone
+- Masks: a mask's Blacks, Hue at Amount above 100%, Saturation above +100, Color Grading and Point Tone
   Curves at Amount above 100%, Dehaze below −50, Temp's strength (SDR's), Shadows' HDR
   error (twice SDR's on the patches), and masks on the GPU's HDR preview ([Masks](#masks)).
 - Clarity beyond ±50 and Dehaze below −70 in HDR ([Presence](#presence)).

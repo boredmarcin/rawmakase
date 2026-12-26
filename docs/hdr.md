@@ -527,7 +527,7 @@ HDR reference family):
 | --- | --- |
 | S3 default | Identity from scene 0.5 up (`scene_tone::hdr_whites::IDENTITY_FROM`), with the default black point's toe below, whatever the sensor's white or the photo's maximum. SDR's shoulder to the white point is not applied. |
 | Exposure | A gain before S3, as in SDR. |
-| Whites | A measured gain over scene value (`scene_tone::hdr_whites`), the same at every sensor white and HDR limit. Negative Whites is the same at every photo maximum too. Positive Whites is a gain of the color's luminance over the default curve (RGBTone), so it keeps colors' saturation as Camera Raw's does; negative Whites is the gained curve RGBTone. Positive Whites follows the photo's level, twice its 99th percentile of luminance with Exposure (`PhotoMeasures::hdr_whites_level`): the darker it is, the further Whites stretches, and from a level of 4 up the gain no longer changes. Rendered up to +50; above it refused, as no level reaches Camera Raw's render: at Camera Raw's own best level per photo, 4 of 12 training photos stay 0.17–0.52 stop off above white at +75 and +100. |
+| Whites | A measured gain over scene value (`scene_tone::hdr_whites`), the same at every sensor white and HDR limit. Negative Whites is the same at every photo maximum too (the gained curve RGBTone). Positive Whites is Camera Raw 19.0.1's closed-form gain `1 + A · S / (S + 1)` keyed on `S = 0.25 R + 0.50 G + 0.25 B` and applied before the default black toe (so it stretches the shadow key too, and keeps colors' saturation). Its amplitude `1 + A(w, L) = (1 + A₁₀₀(L))^(w^1.409)` with `A₁₀₀(L) = (4 / min(L, 2))² − 1` follows the photo's level `PhotoMeasures::hdr_whites_level` (from the non-flat 99th-percentile grid luminance, Exposure, and narrow-DR lift) and plateaus from a level of 2 up. Rendered up to +50; above it refused because the per-photo level still misses Camera Raw on holdout photos at +75 and +100. |
 | Blacks, default black | As in SDR, on values below 1; values above white are left alone. |
 | Profile look table | An HDR profile's 3D table on overrange-encoded values, as the DNG SDK applies it; an ordinary profile's keeps the values above white it scales, its value looked up in the table's own encoding (an sRGB-encoded table's, as camera-matching profiles have, extended above white), and above scene value 1, past its last value slice, a linear table's hue shift fades out over two stops (`camera_profiles::HDR_TABLE_FADE`) rather than holding that slice's, which turned bright warm light yellow: channel by channel from the held result to the hue-unshifted one (its saturation and value scales kept), each channel at least 0.45 of the held one (`HDR_TABLE_FLOOR`), so no channel falls as the light brightens and brightness keeps its order through the curve after; an sRGB-encoded table (a camera-matching profile's, Monochrome ones among them) holds its top slice ([hue above white](records/hdr-stage1-results.md#hue-above-white)). An HDR profile's sRGB-encoded table looks up the sRGB encoding of the overrange-encoded value. |
 | Profile tone curve | `camera_profiles::hdr_tone`: an HDR profile's curve by the DNG SDK's overrange rule; an ordinary curve by the measured extension (ACR3's measured HDR curve, and a fitted deviation for other curves); a curve that never brightens as the identity. RGBTone, except an ordinary curve above white: each channel through it from white up, blended from RGBTone at half white (`hdr_tone::channels_above_white`), as RGBTone along the extension's rising slope turned warm light yellow ([hue above white](records/hdr-stage1-results.md#hue-above-white)). |
@@ -751,13 +751,19 @@ Raw's SDR one ([record](records/hdr-stage1-results.md#masks)):
 - **Color**: SDR's tint of the scene, in full up to a quarter of white and fading out
   by white on the pixel's brightest channel (`masks::local::color_hdr_strength`), as
   Camera Raw's stops tinting there.
-- **Saturation** from 0 to +50, overlapping masks added: Camera Raw's HDR mask
-  Saturation, which keeps a color's value and hue and raises its HSV saturation as a
-  power of itself, s^(1 − 0.74 k^1.4) at Saturation k, at every brightness
-  (`masks::local::saturate_hdr`). Below 0, down to −100, Camera Raw's blends each
-  channel of linear ProPhoto toward the color's HSL lightness, the mean of its largest
-  and smallest channels, by 1 + Saturation, at every brightness
-  (`masks::local::desaturate_hdr`). The SDR rendition keeps SDR's Oklab operator.
+- **Saturation** from −100 to +100, overlapping masks added: Camera Raw 19.0.1's
+  PV2012 C1-smooth HSV/HSL operator on linear ProPhoto RGB, running after
+  `ProfileLookTable` and before `ProfileToneCurve` (`masks::local::saturate_hdr`,
+  `masks::local::desaturate_hdr`). Negative Saturation blends each channel toward the
+  smooth HSL lightness; positive Saturation boosts chroma around the smooth HSV value
+  with red/skin-tone protection on `[−60°, 45°]`, a quadratic shadow rolloff below
+  `1/16`, and a smooth cap near the gamut edge, at every brightness. The SDR rendition
+  keeps SDR's Oklab operator.
+- **Hue** from −180° to +180° (up to Amount 100%): Camera Raw 19.0.1's
+  `sqrt(Rec. 2020)` Rodrigues rotation around `(1, 1, 1)/√3` conserving `R + G + B`
+  (`masks::local::hue_hdr`), running right after Mask Saturation and before
+  `ProfileToneCurve`. Level-independent across stops above white; verified at `+30`,
+  `−60`, and `+100` on validation and holdout photos. Amount above 100% stays refused.
 - **Sharpness and Noise**: SDR's operators on the master's encoded values, as global
   sharpening is; they change detail, not tone.
 - **Whites**: Camera Raw's HDR mask Whites, a gain over brightness of one measured
@@ -786,15 +792,12 @@ Raw's SDR one ([record](records/hdr-stage1-results.md#masks)):
   by the spatial mask weight (`0.004–0.008` stop median above white across six photos).
   Amount above 100% stays refused.
 
-Blacks and Hue in an active mask refuse the master by name ("A mask's Blacks …",
-"A mask's Hue …"), and so do Saturation above +50, Color Grading at Amount above 100%,
+Blacks in an active mask refuses the master by name ("A mask's Blacks …"), and so do
+Hue at Amount above 100%, Saturation above +100, Color Grading at Amount above 100%,
 and Curve at Amount above 100%, with Refine Saturation below 50%, or ending steeply
 left of white. Camera Raw's HDR mask Blacks
 −50 brightens light above white (+0.39 stop at 16 times) and crushes the shadows harder
-than its SDR one. SDR's mask Saturation brightens saturated colors (×1.11 in value at
-+50, Camera Raw's ×1.004), which white's clip hides in SDR; the master's own operator
-misses above white at +75 and +100 on six photos. Hue is SDR's Oklab
-rotation, further from Camera Raw above white than the SDR rendition is below it. A mask's Clarity renders where, with the photo's own and a look's, every
+than its SDR one. A mask's Clarity renders where, with the photo's own and a look's, every
 pixel stays from 0 to +50, the global slider's range: it adds to the photo's in the
 global slider's stage. The check is conservative, taking each mask's Clarity at its
 Amount as reaching every pixel. A mask's Dehaze renders from −50 up to +100, and within
@@ -815,7 +818,8 @@ print, [negative conversion](negative-conversion.md#limits)), Whites above
 mask, master or channel) whose last point is left of white and which, continued from
 it, passes 1.06 at white in the curve's encoding (`hdr_curve::LEFT_END_MEASURED`),
 Clarity beyond ±50, Dehaze below −70,
-a mask's Blacks or Hue, a mask's Saturation above +50, a mask's Color Grading or Curve
+a mask's Blacks, a mask's Hue at Amount above 100%, a mask's Saturation above +100,
+a mask's Color Grading or Curve
 at Amount above 100%, a mask's Clarity outside 0 to +50 with the photo's own, a mask's
 Dehaze below −50 or outside −70 to +100 with the photo's own, a look that sets any of
 these ("Clarity beyond ±50, which the look sets, …"; Adobe

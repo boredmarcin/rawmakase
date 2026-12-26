@@ -505,15 +505,31 @@ impl GlobalTone {
         dark_key: f32,
         black_point: bool,
     ) -> Self {
-        let mut tone = Self::new([0.; 4], 0., blacks, black_key, dark_key, black_point, true);
+        let gains = super::hdr_whites::gains(whites, whites_level);
+        // Camera Raw applies the default black toe after positive Whites, against the
+        // stretched dark key.
+        let effective_dark = if whites > 0. {
+            dark_key + super::hdr_whites::gain(&gains, dark_key.exp2())
+        } else {
+            dark_key
+        };
+        let mut tone = Self::new(
+            [0.; 4],
+            0.,
+            blacks,
+            black_key,
+            effective_dark,
+            black_point,
+            true,
+        );
         // Keep HDR positive Blacks per-channel (matching `main`): the L255 gain split is
         // SDR-only.
         if black_point && blacks > BLACK_REMOVED {
-            tone.default_black = Some(positive_blacks(blacks, dark_key, tone.top - 14.));
+            tone.default_black = Some(positive_blacks(blacks, effective_dark, tone.top - 14.));
             tone.blacks_curve = None;
         }
         tone.whites = whites;
-        tone.hdr = Some(Box::new(super::hdr_whites::gains(whites, whites_level)));
+        tone.hdr = Some(Box::new(gains));
         tone
     }
     /// These curves after a print's curve ([`super::print`]).
@@ -645,14 +661,12 @@ impl GlobalTone {
             None => p,
         };
         let p = match (&self.hdr, &self.neg_whites) {
-            // Positive Whites in HDR is a gain of the color's luminance over the default
-            // curve (its toe), RGBTone: Camera Raw 18.7's keeps colors' saturation as it
-            // brightens them, which RGBTone of the whole gained curve doesn't (Whites +50
-            // on the twelve validation photos adds 0.45 ΔE_ITP against 2.0;
-            // docs/records/hdr-stage1-results.md#whites).
+            // Positive Whites in HDR is a scalar gain keyed on L255 (`0.25 R + 0.50 G +
+            // 0.25 B`), applied before the default black toe (`hdr_toe` + `default_black`),
+            // matching Camera Raw 19.0.1.
             (Some(gains), _) if self.whites > 0. => {
-                let gain = super::hdr_whites::gain(gains, super::luminance(p)).exp2();
-                rgb_tone(p, |x| self.hdr_toe(&self.white, x)).map(|v| v * gain)
+                let gain = super::hdr_whites::gain(gains, luma_255(p)).exp2();
+                rgb_tone(p.map(|v| v * gain), |x| self.hdr_toe(&self.white, x))
             }
             (None, Some(neg)) => {
                 // Camera Raw applies global negative Whites as a scalar gain on L255

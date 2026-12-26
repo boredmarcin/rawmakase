@@ -7,32 +7,25 @@
 //! interpolated; beyond the ramp (scene 12) it stays at its last value.
 //!
 //! Positive Whites follows the photo's level ([`super::PhotoMeasures::hdr_whites_level`],
-//! with Exposure): the lower it is, the further Whites stretches. From a level of 4 up the
-//! gain no longer changes (+100 brightens scene 1 by 1.32 stops and scene 8 by 1.88); at
-//! a level of 0.5 it brightens scene 0.3 by 3.9 stops. It does not follow the sensor's
-//! white or the HDR limit. The table holds the measured positions +25, +50, +75 and +100
-//! at levels 1/8 to 4 in quarter stops, interpolated between them and to no gain at 0;
-//! outside those levels the nearest applies. Above the brightest scene value a level's
-//! ramps measured (where Camera Raw's PQ output reaches 10,000 cd/m²) the gain stays at
-//! its last value.
+//! with Exposure): Camera Raw 19.0.1 scales linear ProPhoto RGB by
+//! `1 + A(w, L) * S / (S + 1)` keyed on `S = L255(rgb) = 0.25 R + 0.50 G + 0.25 B`
+//! before the default black toe, with `A_100(L) = (4 / min(L, 2))^2 - 1` (plateaus at
+//! `A_100 = 3` from `L = 2` up, i.e. `level >= 1`) and
+//! `1 + A(w, L) = (1 + A_100(L))^(w^1.409)`. It does not follow the sensor's white or
+//! the HDR limit, and is sampled onto the shared 85-knot log2 grid so CPU and GPU
+//! (`develop.wgsl`) share one lookup.
 #[rustfmt::skip]
 #[allow(clippy::excessive_precision)]
 mod data {
     include!("hdr_whites_data.rs");
-    include!("hdr_whites_positive_data.rs");
 }
-use data::{
-    POSITIVE, POSITIVE_FIRST, POSITIVE_LEVEL_FIRST, POSITIVE_LEVEL_STEP, POSITIVE_LEVELS,
-    POSITIVE_SAMPLES, POSITIVE_STEP, POSITIVE_VALUES, WHITES, WHITES_FIRST, WHITES_STEP,
-    WHITES_VALUES,
-};
+use data::{WHITES, WHITES_FIRST, WHITES_STEP, WHITES_VALUES};
 
-/// The gains' samples, over log2 scene values from [`FIRST`] in steps of [`STEP`]: the
-/// positive table's grid, which extends the negative one's.
-pub(crate) const SAMPLES: usize = POSITIVE_SAMPLES;
-const FIRST: f32 = POSITIVE_FIRST;
-const STEP: f32 = POSITIVE_STEP;
-const _: () = assert!(WHITES_FIRST == POSITIVE_FIRST && WHITES_STEP == POSITIVE_STEP);
+/// The gains' samples, over log2 scene values from [`FIRST`] in steps of [`STEP`]: 85
+/// quarter-stop knots from −14 to +7 stops, extending the negative table's 73 knots.
+pub(crate) const SAMPLES: usize = 85;
+const FIRST: f32 = WHITES_FIRST;
+const STEP: f32 = WHITES_STEP;
 /// The gains' grid over log2 scene value: the first sample and the step, for the GPU
 /// port, which reads [`gain`]'s samples as they are.
 pub(crate) const GRID: [f32; 2] = [FIRST, STEP];
@@ -62,26 +55,23 @@ pub(crate) fn gains(whites: f32, level: f32) -> [f32; SAMPLES] {
     std::array::from_fn(|k| row(i, k) * (1. - t) + row(i + 1, k) * t)
 }
 
-/// Positive Whites' gains at `whites` (0 to 1) and `level`.
+/// Positive Whites' gains (log2) at `whites` (0 to 1) and `level` (log2 photo level).
+///
+/// Camera Raw 19.0.1 applies `rgb * (1 + A * S / (S + 1))` keyed on `S = L255(rgb)`
+/// before the default black toe, with:
+/// - `A_100(L) = (4 / min(L, 2))^2 - 1` (plateaus at `A_100 = 3` for `L >= 2`, i.e. `level >= 1`),
+/// - `1 + A(w, L) = (1 + A_100(L))^(w^1.409)` (`0.75^1.409 ≈ 2/3`).
+///
+/// Sampled onto the shared log2 grid so CPU and GPU (`develop.wgsl`) share one lookup.
 fn positive(whites: f32, level: f32) -> [f32; SAMPLES] {
-    let levels = POSITIVE_LEVELS;
-    let f = ((level - POSITIVE_LEVEL_FIRST) / POSITIVE_LEVEL_STEP).clamp(0., (levels - 1) as f32);
-    let l = (f as usize).min(levels - 2);
-    let tl = f - l as f32;
-    let at = |w: usize, k: usize| POSITIVE[w][l][k] * (1. - tl) + POSITIVE[w][l + 1][k] * tl;
-    let i = POSITIVE_VALUES
-        .iter()
-        .position(|v| whites <= *v)
-        .unwrap_or(POSITIVE_VALUES.len() - 1);
-    let (low, t) = if i == 0 {
-        (None, whites / POSITIVE_VALUES[0])
-    } else {
-        (
-            Some(i - 1),
-            (whites - POSITIVE_VALUES[i - 1]) / (POSITIVE_VALUES[i] - POSITIVE_VALUES[i - 1]),
-        )
-    };
-    std::array::from_fn(|k| low.map_or(0., |w| at(w, k)) * (1. - t) + at(i, k) * t)
+    let l = level.clamp(-5., 1.).exp2();
+    let ratio = 4. / l;
+    let base = ratio * ratio; // 1 + A_100(L)
+    let a = base.powf(whites.powf(1.409)) - 1.;
+    std::array::from_fn(|k| {
+        let x = (FIRST + k as f32 * STEP).exp2();
+        (1. + a * x / (x + 1.)).log2()
+    })
 }
 
 /// The gain (log2) of `gains` at scene value `x`.
@@ -109,21 +99,23 @@ mod tests {
         }
     }
 
-    /// Camera Raw 18.7, gray ramps through a linear profile at HDR limit 8: positive
-    /// Whites stretches a darker photo much further, and stops changing from a level of
-    /// 4 up. log2 gains over the Whites 0 render.
+    /// Camera Raw 19.0.1, gray and color ramps through a linear profile at HDR limit 8:
+    /// positive Whites follows `1 + A * x / (x + 1)` with `A_100(L) = (4 / min(L, 2))^2 - 1`,
+    /// plateauing from `L = 2` (`level = 1`) up.
     #[test]
     fn positive_whites_follows_the_photo_level() {
-        // A ramp peaking at 16 (level 4 and above): +100 at scene 1 and 8.
-        assert!((gain(&gains(1., 4.), 1.) - 1.322).abs() < 0.01);
-        assert!((gain(&gains(1., 4.), 8.) - 1.875).abs() < 0.01);
-        assert!((gain(&gains(0.5, 4.), 1.) - 0.424).abs() < 0.01);
-        assert_eq!(gains(1., 2.), gains(1., 6.));
-        // A ramp peaking at 0.5 (level −1): +50 and +100 at scene 0.3.
-        assert!((gain(&gains(0.5, -1.), 0.3) - 0.891).abs() < 0.01);
-        assert!((gain(&gains(1., -1.), 0.3) - 3.885).abs() < 0.01);
-        // A ramp peaking at 1, at +25.
-        assert!((gain(&gains(0.25, 0.), 1.) - 0.30).abs() < 0.01);
+        // Plateau (level >= 1, L >= 2): A_100 = 3, +100 at scene 1 gives 1 + 3/2 = 2.5 (1.322 EV),
+        // at scene 8 gives 1 + 24/9 = 3.667 (1.874 EV).
+        assert!((gain(&gains(1., 4.), 1.) - 1.322).abs() < 0.005);
+        assert!((gain(&gains(1., 4.), 8.) - 1.874).abs() < 0.005);
+        assert!((gain(&gains(0.5, 4.), 1.) - 0.425).abs() < 0.005);
+        assert_eq!(gains(1., 1.), gains(1., 6.));
+        // A darker photo (L = 0.5, level = −1): A_100 = 63, +100 at scene 0.3 gives
+        // 1 + 63 * 0.3 / 1.3 = 15.538 (3.958 EV).
+        assert!((gain(&gains(0.5, -1.), 0.3) - 0.903).abs() < 0.01);
+        assert!((gain(&gains(1., -1.), 0.3) - 3.958).abs() < 0.01);
+        // L = 1 (level = 0), at +25: A = 16^(0.25^1.409) - 1 = 0.481, at x=1 -> 1.241 (0.311 EV).
+        assert!((gain(&gains(0.25, 0.), 1.) - 0.311).abs() < 0.01);
         // Monotonic in Whites, and from no gain at 0.
         for level in [-3., -1.3, 0., 1.7, 4.] {
             let mut last = 0.;

@@ -1384,13 +1384,18 @@ fn print_render(q: vec3<f32>) -> vec3<f32> {
 fn scene_global(q_in: vec3<f32>) -> vec3<f32> {
     let whites = p(P_SCENE_KEYS + 3u);
     let neg_whites = offset(P_SCENE_NEG_WHITES);
-    let q = print_render(max(q_in, vec3(0.0)));
+    let q_raw = print_render(max(q_in, vec3(0.0)));
+    // Positive Whites in HDR: scalar gain keyed on L255 applied before the default black toe.
+    let lum_gain = V_HDR && whites > 0.0;
+    let q = select(
+        q_raw,
+        q_raw * exp2(hdr_gain(dot(q_raw, vec3(0.25, 0.50, 0.25)))),
+        lum_gain,
+    );
     let lo = min(min(q.x, q.y), q.z);
     let hi = max(max(q.x, q.y), q.z);
     var ya: f32;
     var yb: f32;
-    // Positive Whites in HDR: the toe RGBTone, times the gain of the color's luminance.
-    let lum_gain = V_HDR && whites > 0.0;
     if lum_gain {
         ya = hdr_toe(lo);
         yb = hdr_toe(hi);
@@ -1408,9 +1413,7 @@ fn scene_global(q_in: vec3<f32>) -> vec3<f32> {
     if hi - lo > 1e-12 {
         out = ya + (yb - ya) * (q - lo) / (hi - lo);
     }
-    if lum_gain {
-        out = out * exp2(hdr_gain(dot(q_in, vec3(0.2880402, 0.7118741, 0.0000857))));
-    } else if !V_HDR && neg_whites >= 0 {
+    if !V_HDR && neg_whites >= 0 {
         out = apply_luma_linear_curve(out, neg_whites);
     }
     let black = offset(P_SCENE_DEFAULT_BLACK);

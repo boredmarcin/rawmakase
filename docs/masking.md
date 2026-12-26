@@ -273,7 +273,11 @@ model's; removing the sky model removes it.
     ±50 mired or ±50 tint shift at ±100.
   - Texture and Clarity scale the samples by the local-contrast detail the global
     sliders use.
-  - Hue rotates and Saturation scales Oklab chroma before toning.
+  - Hue rotates and Saturation scales Oklab chroma before toning in SDR. In HDR
+    masters, Mask Saturation (−100 to +100) and Mask Hue (up to Amount 100%) use
+    Camera Raw 19.0.1's linear ProPhoto PV2012 HSV/HSL and `sqrt(Rec. 2020)`
+    Rodrigues operators right after `ProfileLookTable` and before `ProfileToneCurve`
+    ([HDR masks](hdr.md#masks)).
   - **Point curves and Color Grading** run together in one sequential per-mask
     pass in mask-list order (`0 → n − 1`) in linear ProPhoto RGB, immediately
     after global Color Grading and a look's split toning (and after Black &
@@ -322,9 +326,12 @@ model's; removing the sky model removes it.
 - Local point curves, local Refine Saturation, and mask Color Grading are
   measured against Camera Raw 19.0.1 in both SDR (`synthetic-d65.dng`, above)
   and HDR (synthetic ramps and six CC0 validation photos, up to Amount 100%;
-  [HDR masks](hdr.md#masks)). None of the other local sliders have been measured
-  against Camera Raw: Contrast, Highlights, Shadows, Whites, Blacks and Dehaze
-  reuse the global measurements; Temp, Tint, Hue, Saturation, Color, Texture,
+  [HDR masks](hdr.md#masks)). Mask Hue (up to Amount 100%) and Mask Saturation
+  (−100 to +100) are measured against Camera Raw 19.0.1 in HDR on synthetic
+  color cubes, six validation photos, and six holdout photos
+  ([HDR masks](hdr.md#masks)). None of the other local sliders have been measured
+  against Camera Raw in SDR: Contrast, Highlights, Shadows, Whites, Blacks and Dehaze
+  reuse the global measurements; Temp, Tint, Hue (SDR), Saturation (SDR), Color, Texture,
   Clarity, Sharpness and Noise are our own approximations of Lightroom's
   behaviour.
 - Lightroom's gradient and brush feather profiles, Flow build-up and Auto Mask edge
