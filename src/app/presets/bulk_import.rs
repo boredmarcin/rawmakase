@@ -110,6 +110,8 @@ impl Editor {
         } else {
             self.core.messages.done(said);
         }
+        let said = self.core.messages.line().to_owned();
+        self.color_checker_imported(&said);
         self.onboarding.imported(summary);
     }
     /// Lists the open photo's profiles again once an import has added some.

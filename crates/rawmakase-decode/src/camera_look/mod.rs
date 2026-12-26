@@ -23,7 +23,7 @@ pub mod cache;
 mod film_looks_fit;
 mod gate;
 mod pairs;
-mod solve;
+pub(crate) mod solve;
 
 pub use gate::Scores;
 pub use pairs::Alignment;
@@ -51,7 +51,7 @@ pub const FIT_VERSION: u32 = 9;
 const PROXY_EDGE: u32 = 192;
 const RENDER_FACTOR: u32 = 4;
 /// Linear ProPhoto RGB to XYZ D50.
-const PRO_TO_XYZ: [[f32; 3]; 3] = [
+pub(crate) const PRO_TO_XYZ: [[f32; 3]; 3] = [
     [0.797_674_9, 0.135_191_7, 0.031_353_4],
     [0.288_040_2, 0.711_874_1, 0.000_085_7],
     [0., 0., 0.825_210],
@@ -185,7 +185,7 @@ fn full_render(
 /// (the image is white balanced by `Metadata::wb`), else 0. Sampled through the
 /// render's geometry, a sample above 0 touched a clipped pixel, whatever gains the
 /// lens correction or a gain map multiply it by.
-fn clip_indicator(
+pub(crate) fn clip_indicator(
     im: &rawmakase_model::camera_data::CameraImage,
 ) -> rawmakase_model::camera_data::CameraImage {
     let wb = im.metadata.wb.map(|v| v.max(1e-6));
@@ -541,7 +541,7 @@ fn fit_pairs(
         None => {
             let xyz: Vec<Rgb> = fit_target.iter().map(|p| mul(PRO_TO_XYZ, *p)).collect();
             let forward =
-                solve::forward_matrix(&pick(&proxy.camera, &fitting), &xyz).map_err(refuse)?;
+                solve::forward_matrix(&pick(&proxy.camera, &fitting), &xyz, 64).map_err(refuse)?;
             let base = fitted::matrix_base(m, forward).map_err(|e| refuse(format!("{e:#}")))?;
             (base, true)
         }

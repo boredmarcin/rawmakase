@@ -676,7 +676,7 @@ pub(super) fn monochrome_look(scene: &[Rgb], target: &[Rgb]) -> FittedLook {
 }
 
 /// D50's white, where a forward matrix takes the camera's neutral.
-const D50: [f64; 3] = [0.9642, 1., 0.8249];
+pub(crate) const D50: [f64; 3] = [0.9642, 1., 0.8249];
 
 /// A forward matrix from white-balanced camera RGB to XYZ D50, fitted to the
 /// preview's color. The camera's tone curve changes how bright each color is, not
@@ -684,8 +684,9 @@ const D50: [f64; 3] = [0.9642, 1., 0.8249];
 /// does (their cross product, of both at unit length, is least), with a ridge of
 /// 10⁻⁴ of the data's trace, and the matrix must take camera neutral [1, 1, 1] to
 /// D50 white with Y = 1, as a DNG ForwardMatrix does. Refused when a coefficient
-/// reaches 8 or the matrix is badly conditioned (condition number 10⁶).
-pub(super) fn forward_matrix(camera: &[Rgb], xyz: &[Rgb]) -> Result<Matrix, String> {
+/// reaches 8, the matrix is badly conditioned (condition number 10⁶) or fewer than
+/// `least` colors are bright enough to have a direction.
+pub(crate) fn forward_matrix(camera: &[Rgb], xyz: &[Rgb], least: usize) -> Result<Matrix, String> {
     let unit = |v: Rgb| {
         let v = v.map(f64::from);
         let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
@@ -697,7 +698,7 @@ pub(super) fn forward_matrix(camera: &[Rgb], xyz: &[Rgb]) -> Result<Matrix, Stri
         .filter(|(c, t)| c.iter().all(|v| *v > 1e-4) && t[1] > 1e-3)
         .map(|(c, t)| (unit(*c), unit(*t)))
         .collect();
-    if pairs.len() < 64 {
+    if pairs.len() < least {
         return Err("Too few colors to fit a matrix".into());
     }
     // m, row by row, as x[3r + j]; each sample's (m c) × t is linear in x.
@@ -749,7 +750,7 @@ pub(super) fn forward_matrix(camera: &[Rgb], xyz: &[Rgb]) -> Result<Matrix, Stri
 }
 /// The solution of the augmented system `a` (each row its coefficients, then the
 /// right-hand side), by Gaussian elimination with partial pivoting.
-fn gauss_solve(mut a: Vec<Vec<f64>>) -> Option<Vec<f64>> {
+pub(crate) fn gauss_solve(mut a: Vec<Vec<f64>>) -> Option<Vec<f64>> {
     let n = a.len();
     for col in 0..n {
         let pivot = (col..n).max_by(|i, j| a[*i][col].abs().total_cmp(&a[*j][col].abs()))?;
@@ -773,7 +774,7 @@ fn gauss_solve(mut a: Vec<Vec<f64>>) -> Option<Vec<f64>> {
     }
     x.iter().all(|v| v.is_finite()).then_some(x)
 }
-fn invert(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+pub(crate) fn invert(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
     let [a, b, c] = m;
     let det = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0])
         + a[2] * (b[0] * c[1] - b[1] * c[0]);
@@ -1236,7 +1237,7 @@ mod tests {
                 x.map(|v| v * k)
             })
             .collect();
-        let m = forward_matrix(&camera, &xyz).unwrap();
+        let m = forward_matrix(&camera, &xyz, 64).unwrap();
         for (a, b) in m.iter().flatten().zip(truth.iter().flatten()) {
             assert!((a - b).abs() < 1e-2, "{m:?}");
         }
@@ -1245,7 +1246,7 @@ mod tests {
             (white[1] - 1.).abs() < 1e-4 && (white[0] - 0.9642).abs() < 1e-4,
             "{white:?}"
         );
-        assert!(forward_matrix(&camera[..10], &xyz[..10]).is_err());
+        assert!(forward_matrix(&camera[..10], &xyz[..10], 64).is_err());
     }
 
     #[test]
