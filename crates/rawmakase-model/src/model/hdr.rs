@@ -468,7 +468,7 @@ fn masked_saturation_measured(r: &super::recipe::Recipe) -> bool {
         .filter(|g| g.is_active() && g.adjust.saturation > 0.)
         .map(|g| g.adjust.saturation * g.amount)
         .sum::<f32>()
-        <= MASK_SATURATION_MEASURED
+        <= MASK_SATURATION_MEASURED + 1e-5
 }
 
 /// Whether every pixel's Clarity stays in the range the global slider renders in, 0 to
@@ -937,6 +937,16 @@ mod tests {
         second.amount = 0.5;
         saturation.masks.push(second);
         assert!(check_recipe(&saturation).is_err());
+        // Ten active masks of +10 Saturation sum to 1.00000012 in f32; rounding
+        // tolerance accepts +100 while refusing totals materially above +100.
+        let mut ten = masked.clone();
+        ten.masks[0].adjust.saturation = 0.1;
+        ten.masks = vec![ten.masks[0].clone(); 10];
+        assert!(check_recipe(&ten).is_ok());
+        let mut extra = ten.masks[0].clone();
+        extra.adjust.saturation = 0.01;
+        ten.masks.push(extra);
+        assert!(check_recipe(&ten).is_err());
         // Clarity renders where, with the photo's own, it stays from 0 to +50, as the
         // global slider does; overlapping masks add.
         let mut clarity = masked.clone();

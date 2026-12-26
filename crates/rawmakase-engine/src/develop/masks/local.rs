@@ -479,7 +479,7 @@ mod tests {
         );
         // Gray and negative Saturation are left alone; near-neutral ULPs and +Inf stay safe.
         assert_eq!(saturate_hdr(&d, [2.; 3]), [2.; 3]);
-        let near_gray = [16.0, 16.0, f32::from_bits(16.0f32.to_bits() - 1)];
+        let near_gray = [16.0, 16.0, f32::from_bits(16.0f32.to_bits() + 1)];
         let q_near = saturate_hdr(&d, near_gray);
         assert!(
             q_near

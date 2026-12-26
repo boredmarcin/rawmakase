@@ -1249,9 +1249,8 @@ fn hdr_gain(x: f32) -> f32 {
     let i = min(floor(f), n - 2.0);
     return mix(table(base + i32(i)), table(base + i32(i) + 1), f - i);
 }
-// GlobalTone::white_at in an HDR render: the identity from HDR_IDENTITY_FROM up, the
-// default black point's toe below it (the white curve at Whites 0, which `hdr` builds
-// the rows at), each times the Whites gain.
+// GlobalTone::white_at for non-positive HDR Whites: `hdr_toe(x)` times the Whites gain
+// (positive HDR Whites applies its L255 gain before `hdr_toe` in `scene_global`).
 fn hdr_white(x: f32) -> f32 {
     return hdr_toe(x) * exp2(hdr_gain(x));
 }
